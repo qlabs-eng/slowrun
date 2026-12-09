@@ -80,6 +80,7 @@ The tiny track caps runs at a single 8xH100 node for at most 15 minutes.
 13 | 3.315 | Add fp8 MTP + full-layer XSA | 06/08/26 | 13.9 mins | [Script](https://github.com/qlabs-eng/slowrun/blob/9732ac294aba594a1fbb3aff1bb93cfdf2ce6788/tiny/train.py) | [@Mister-dev-oss](https://github.com/Mister-dev-oss)
 14 | 3.307 | Merge 2x recurrence with latest changes | 06/14/26 | 14.1 mins | [Script](https://github.com/qlabs-eng/slowrun/blob/d1fbdb76386347f1097ed051f4bebaef2c17758d/tiny/train.py) | [@neel04](https://x.com/awesome_ruler_)
 15 | 3.295 | First-order meta-gradient every step on the MLP matrices | 09/05/26 | 14.2 mins | [Script](https://github.com/qlabs-eng/slowrun/blob/45bf3fdf229c2079f276142073838b924a333ba1/tiny/train.py) | [@xingyudang](https://x.com/xingyudang)
+16 | 3.272 | Proposed: holdout-selected probability mixture of 19 sketched trajectory averages, seed 42 ([PR #105](https://github.com/qlabs-eng/slowrun/pull/105), pending review) | 10/30/26 | 14.31 mins training; 20.3 mins total wall clock including compile and final ensemble evaluation | [Script](https://github.com/emaph83/slowrun/blob/381508113153a492a677606777107ddb508c816c/tiny/train.py) | [@emaph83](https://github.com/emaph83)
 
 
 
