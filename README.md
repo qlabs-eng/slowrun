@@ -57,6 +57,7 @@ The limited-compute track caps runs at a single 8xH100 node for at most 1 hour.
 19 | 3.204 | Add document-level shuffling | 04/24/26 | 59.0 mins | [Script](https://github.com/qlabs-eng/slowrun/blob/a4732774888d535f681295de4ef1c66a57a3cc60/train.py) | [@samacqua](https://x.com/Sam_Acqua)
 20 | 3.195 | Add weight decay schedule, adjust learning rate schedule | 04/26/26 | 59.0 mins | [Script](https://github.com/qlabs-eng/slowrun/blob/571b296eda47bdd291937d017ea49f23317088cb/train.py) | [@shmublu](https://x.com/ShmuelBerman)
 21 | 3.183 | First-order meta-gradient every step on the MLP matrices | 09/05/26 | 59.3 mins | [Script](https://github.com/qlabs-eng/slowrun/blob/45bf3fdf229c2079f276142073838b924a333ba1/train.py) | [@xingyudang](https://x.com/xingyudang)
+22 | 3.177 | Proposed: 12-member snapshot ensemble of checkpoints and sketched weight averages, seed 42 ([PR #104](https://github.com/qlabs-eng/slowrun/pull/104), pending review) | 10/30/26 | 58.36 mins training + 6.42 mins final ensemble evaluation | [Script](https://github.com/emaph83/slowrun/blob/d48b8010a024303aa7a2b08ceacdfa5937d0e428/train.py) | [@emaph83](https://github.com/emaph83)
 
 
 ### Tiny Track (15 minutes)
