@@ -4,9 +4,12 @@ Code is based on Nanochat (https://github.com/karpathy/nanochat), with modificat
 Made for the Tiny Track of the NanoGPT Slowrun benchmark.
 
 This is the 2x-recurrence variant (recurrent latent-state model with a scheduled
-number of network passes), extended with two features from the tiny track:
-  * fp8 multi-token prediction (MTP) via the fused softcapped CE CUDA kernel, and
-  * full-layer exclusive self-attention (xsa_mode="all").
+number of network passes), extended with:
+  * fp8 multi-token prediction (MTP) via the fused softcapped CE CUDA kernel,
+  * full-layer exclusive self-attention (xsa_mode="all"),
+  * every-step first-order meta-gradient on the trunk MLP matrices, and
+  * shared GPT-2 BPE merge-tree embedding composition for wte and lm_head
+    (baked to static [V, D] tables for zero serving overhead).
 
 Usage:
     torchrun --standalone --nproc_per_node=8 tiny/train.py
@@ -132,6 +135,17 @@ parser.add_argument("--mg-every", type=int, default=1, help="meta-gradient step 
 parser.add_argument("--mg-step-norm", type=float, default=0.5, help="L2 norm of the temporary step on the plastic matrices")
 parser.add_argument("--mg-step-schedule", type=str, default="const", choices=["const", "lr"])
 parser.add_argument("--mg-plastic", type=str, default="mlp_all", choices=["matrix_all", "mlp_all"])
+# --- shared GPT-2 BPE merge-tree embedding composer (default for this entry; --no-comp-bpe = entry 15) ---
+parser.add_argument("--no-comp-bpe", action="store_true",
+                    help="Disable shared BPE merge-tree composer on wte/lm_head (reverts to entry 15)")
+parser.add_argument("--comp-tree-hid", type=int, default=256)
+parser.add_argument("--comp-mlp-hid", type=int, default=1536)
+parser.add_argument("--comp-lr", type=float, default=0.04)
+parser.add_argument("--comp-base-lr", type=float, default=0.03)
+parser.add_argument("--comp-wd", type=float, default=0.4)
+parser.add_argument("--comp-dropout", type=float, default=0.1)
+parser.add_argument("--comp-wte-scale-max", type=float, default=0.05)
+parser.add_argument("--comp-lm-scale-max", type=float, default=0.032)
 args = parser.parse_args()
 
 # Resolve output path
@@ -399,6 +413,15 @@ class GPTConfig:
     xsa_mode: str = "all"
     xsa_eps: float = 1e-4
     num_iterations: int = NUM_ITERATIONS
+    comp_bpe: bool = True
+    comp_tree_hid: int = 256
+    comp_mlp_hid: int = 1536
+    comp_lr: float = 0.04
+    comp_base_lr: float = 0.03
+    comp_wd: float = 0.4
+    comp_dropout: float = 0.1
+    comp_wte_scale_max: float = 0.05
+    comp_lm_scale_max: float = 0.032
 
 def norm(x):
     return F.rms_norm(x, (x.size(-1),))
@@ -504,19 +527,276 @@ class CastedLinearT(nn.Module):
         return x @ self.weight.type_as(x)
 
 
+def build_gpt2_bpe_tree(encoder):
+    """Build deterministic binary BPE merge tree for GPT-2 (50,257 tokens, 257 leaves, 8 levels)."""
+    ranks = encoder._mergeable_ranks
+    inv = {v: k for k, v in ranks.items()}
+    vocab_size = encoder.n_vocab
+
+    children = {}
+    depth = {}
+    for tid in range(vocab_size):
+        bs = inv.get(tid)
+        if bs is None or len(bs) == 1:
+            depth[tid] = 0
+        else:
+            parts = [bytes([b]) for b in bs]
+            while len(parts) > 2:
+                best_r, best_i = 10**9, -1
+                for i in range(len(parts) - 1):
+                    r = ranks.get(parts[i] + parts[i + 1], 10**9)
+                    if r < best_r:
+                        best_r, best_i = r, i
+                parts[best_i:best_i + 2] = [parts[best_i] + parts[best_i + 1]]
+            children[tid] = (ranks[parts[0]], ranks[parts[1]])
+
+    for tid in sorted(children.keys()):
+        l_id, r_id = children[tid]
+        depth[tid] = max(depth[l_id], depth[r_id]) + 1
+
+    max_depth = max(depth.values())
+    level_nodes = [[] for _ in range(max_depth + 1)]
+    for tid in range(vocab_size):
+        level_nodes[depth[tid]].append(tid)
+
+    topo_idx = {}
+    cur = 0
+    for tid in level_nodes[0]:
+        topo_idx[tid] = cur
+        cur += 1
+
+    level_pairs = []
+    for d_lvl in range(1, max_depth + 1):
+        lt, rt = [], []
+        for tid in level_nodes[d_lvl]:
+            l_id, r_id = children[tid]
+            lt.append(topo_idx[l_id])
+            rt.append(topo_idx[r_id])
+            topo_idx[tid] = cur
+            cur += 1
+        level_pairs.append((torch.tensor(lt, dtype=torch.long), torch.tensor(rt, dtype=torch.long)))
+
+    assert cur == vocab_size, f"Expected {vocab_size} nodes, got {cur}"
+    vid_to_topo = torch.tensor([topo_idx[tid] for tid in range(vocab_size)], dtype=torch.long)
+    leaf_tids = torch.tensor(level_nodes[0], dtype=torch.long)
+    return len(level_nodes[0]), leaf_tids, vid_to_topo, level_pairs
+
+
+class _RowShardAllGather(torch.autograd.Function):
+    """Gather row-sharded [V/W, D] -> [V, D]; backward uses reduce_scatter(SUM) so
+    DistMuonAdamW's AVG yields the exact unsharded mean-loss gradient."""
+    @staticmethod
+    def forward(ctx, x_local):
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            ws = dist.get_world_size()
+            x_c = x_local.contiguous()
+            out = torch.empty((ws * x_c.size(0), x_c.size(1)), dtype=x_c.dtype, device=x_c.device)
+            dist.all_gather_into_tensor(out, x_c)
+            ctx.world_size = ws
+            ctx.local_rows = x_c.size(0)
+            return out
+        ctx.world_size = 1
+        return x_local
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if ctx.world_size > 1:
+            g_c = grad_out.contiguous()
+            grad_local = torch.empty((ctx.local_rows, g_c.size(1)), dtype=g_c.dtype, device=g_c.device)
+            dist.reduce_scatter_tensor(grad_local, g_c, op=dist.ReduceOp.SUM)
+            return grad_local
+        return grad_out
+
+
+class _ShardedVocabCenter(torch.autograd.Function):
+    """Differentiable zero-mean centering across valid vocab rows (4 KB all_reduce)."""
+    @staticmethod
+    def forward(ctx, x_local, valid_mask_local, vocab_size):
+        vm = valid_mask_local
+        s = (x_local.float() * vm).sum(dim=0, keepdim=True)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(s, op=dist.ReduceOp.SUM)
+        mean = (s / float(vocab_size)).to(x_local.dtype)
+        ctx.save_for_backward(vm)
+        ctx.vocab_size = float(vocab_size)
+        return x_local - mean * vm.to(x_local.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (vm,) = ctx.saved_tensors
+        s = (grad_out.float() * vm).sum(dim=0, keepdim=True)
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(s, op=dist.ReduceOp.SUM)
+        mean_g = (s / ctx.vocab_size).to(grad_out.dtype)
+        return grad_out - mean_g * vm.to(grad_out.dtype), None, None
+
+
+class _CompBlock(nn.Module):
+    """Residual RMSNorm -> ReLU^2 MLP block for compositional embedding tables.
+    Avoids '.mlp.' in parameter names so the MG plastic-matrix filter excludes the composer."""
+    def __init__(self, d, hid, dropout=0.0):
+        super().__init__()
+        self.c_fc = nn.Linear(d, hid, bias=False)
+        self.c_proj = nn.Linear(hid, d, bias=False)
+        self.drop = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+
+    def forward(self, x):
+        return x + self.drop(self.c_proj(F.relu(self.c_fc(norm(x))).square())).to(x.dtype)
+
+
+class GPT2TreeComposer(nn.Module):
+    """Shared GPT-2 BPE merge tree + row-sharded additive residuals for wte and lm_head.
+    Centering follows norm -> center -> norm to prevent sqrt(2)^L rank-1 mean collapse
+    and keep rare tokens from hijacking the mean. Bakes once to static [V, D] / [D, V]."""
+    def __init__(self, config, padded_vocab, encoder=None):
+        super().__init__()
+        self.vocab_size = config.vocab_size
+        self.padded_vocab = padded_vocab
+        self.n_embd = config.n_embd
+        self.tree_hid = config.comp_tree_hid
+        self.mlp_hid = config.comp_mlp_hid
+        self.comp_dropout = float(config.comp_dropout)
+        self.wte_scale_max = float(config.comp_wte_scale_max)
+        self.lm_scale_max = float(config.comp_lm_scale_max)
+        ws = dist.get_world_size() if dist.is_initialized() else 1
+        rk = dist.get_rank() if dist.is_initialized() else 0
+        self.shard_res = (ws > 1) and (padded_vocab % ws == 0)
+        self.shard_world_size = ws if self.shard_res else 1
+        self.shard_rank = rk if self.shard_res else 0
+        self.res_rows = (padded_vocab // ws) if self.shard_res else padded_vocab
+        self.tree_drop = nn.Dropout(self.comp_dropout) if self.comp_dropout > 0.0 else nn.Identity()
+
+        if encoder is None:
+            encoder = tiktoken.get_encoding("gpt2")
+        n_leaves, leaf_tids, vid_to_topo, level_pairs = build_gpt2_bpe_tree(encoder)
+        self.n_levels = len(level_pairs) + 1
+        self.register_buffer("leaf_tids", leaf_tids, persistent=False)
+        self.register_buffer("vid_to_topo", vid_to_topo, persistent=False)
+        for idx, (lt, rt) in enumerate(level_pairs, start=1):
+            self.register_buffer(f"left_{idx}", lt, persistent=False)
+            self.register_buffer(f"right_{idx}", rt, persistent=False)
+        valid_mask = torch.zeros(padded_vocab, 1, dtype=torch.float32)
+        valid_mask[:config.vocab_size] = 1.0
+        self.register_buffer("valid_mask", valid_mask, persistent=False)
+        r0 = self.shard_rank * self.res_rows
+        self.register_buffer("valid_mask_local", valid_mask[r0:r0 + self.res_rows].clone(), persistent=False)
+
+        d = config.n_embd
+        self.base_emb = nn.Parameter(torch.empty(n_leaves, d, dtype=torch.float32))
+        self.merge_fc = nn.Linear(2 * d, self.tree_hid, bias=False)
+        self.merge_proj = nn.Linear(self.tree_hid, d, bias=False)
+        self.post_wte = nn.ModuleList([_CompBlock(d, self.mlp_hid, self.comp_dropout)])
+        self.res_wte = nn.Parameter(torch.zeros(self.res_rows, d, dtype=torch.float32))
+        self.wte_scale = nn.Parameter(torch.full((1, 1), min(0.03, self.wte_scale_max), dtype=torch.float32))
+        self.post_lm = nn.ModuleList([_CompBlock(d, self.mlp_hid, self.comp_dropout)])
+        self.res_lm = nn.Parameter(torch.zeros(self.res_rows, d, dtype=torch.float32))
+        self.lm_scale = nn.Parameter(torch.full((1, 1), 0.01, dtype=torch.float32))
+
+    @torch.no_grad()
+    def init_weights(self):
+        d = self.n_embd
+        target_r = math.sqrt(d)
+        torch.nn.init.normal_(self.base_emb, mean=0.0, std=1.0)
+        self.base_emb.mul_(target_r / (self.base_emb.norm(dim=-1, keepdim=True) + 1e-8))
+        s_fc = math.sqrt(3.0 / (2 * d))
+        s_mp = 0.5 * math.sqrt(3.0 / self.tree_hid)
+        torch.nn.init.uniform_(self.merge_fc.weight, -s_fc, s_fc)
+        torch.nn.init.uniform_(self.merge_proj.weight, -s_mp, s_mp)
+        s_in = math.sqrt(3.0 / d)
+        s_out = 0.5 * math.sqrt(3.0 / self.mlp_hid)
+        for blk in (*self.post_wte, *self.post_lm):
+            torch.nn.init.uniform_(blk.c_fc.weight, -s_in, s_in)
+            torch.nn.init.uniform_(blk.c_proj.weight, -s_out, s_out)
+        self.res_wte.zero_()
+        self.res_lm.zero_()
+        self.wte_scale.fill_(min(0.03, self.wte_scale_max))
+        self.lm_scale.fill_(0.01)
+
+    @torch.no_grad()
+    def project_constraints(self):
+        target_r = math.sqrt(self.n_embd)
+        self.base_emb.mul_(target_r / (self.base_emb.norm(dim=-1, keepdim=True) + 1e-8))
+        self.wte_scale.clamp_(0.001, self.wte_scale_max)
+        self.lm_scale.clamp_(0.001, self.lm_scale_max)
+
+    def compose_tree(self):
+        inv_sqrt2 = 0.7071067811865476
+        tree_dtype = torch.bfloat16 if (self.base_emb.is_cuda and torch.is_autocast_enabled()) else torch.float32
+        W_L, W_R = self.merge_fc.weight.chunk(2, dim=1)
+        b0 = norm(self.base_emb.to(tree_dtype))
+        b0 = norm(b0 - b0.float().mean(dim=0, keepdim=True).to(tree_dtype))
+        E_cur = b0
+        for d_lvl in range(1, self.n_levels):
+            e_L = E_cur[getattr(self, f"left_{d_lvl}")]
+            e_R = E_cur[getattr(self, f"right_{d_lvl}")]
+            h = F.linear(e_L, W_L) + F.linear(e_R, W_R)
+            delta = self.tree_drop(self.merge_proj(F.relu(h).square()))
+            e_d = norm((e_L + e_R) * inv_sqrt2 + delta.to(tree_dtype))
+            if e_d.size(0) >= 64:
+                e_d = norm(e_d - e_d.float().mean(dim=0, keepdim=True).to(tree_dtype))
+            E_cur = torch.cat([E_cur, e_d], dim=0)
+        E_tree = E_cur[self.vid_to_topo]
+        E_tree = norm(E_tree - E_tree.float().mean(dim=0, keepdim=True).to(tree_dtype))
+        if self.padded_vocab > self.vocab_size:
+            return F.pad(E_tree, (0, 0, 0, self.padded_vocab - self.vocab_size))
+        return E_tree
+
+    def run_post_local(self, E_local):
+        h_wte = self.post_wte[0](E_local)
+        h_lm = self.post_lm[0](E_local)
+        return norm(h_wte.float()), norm(h_lm.float())
+
+    def finalize_local_shards(self, h_wte, h_lm):
+        target_dtype = torch.bfloat16 if h_wte.is_cuda else torch.float32
+        ew_raw = norm(norm(h_wte.float()) * self.wte_scale.float() + self.res_wte.float())
+        E_wte_local = (ew_raw * self.valid_mask_local).to(target_dtype)
+        el_raw = norm(h_lm.float()) * self.lm_scale.float() + self.res_lm.float()
+        E_lm_local = (el_raw * self.valid_mask_local).to(target_dtype)
+        return E_wte_local, E_lm_local
+
+    def forward(self):
+        E_pad = self.compose_tree()
+        if self.shard_res:
+            r0 = self.shard_rank * self.res_rows
+            h_wte, h_lm = self.run_post_local(E_pad[r0:r0 + self.res_rows])
+            h_wte = _ShardedVocabCenter.apply(h_wte, self.valid_mask_local, self.vocab_size)
+            h_lm = _ShardedVocabCenter.apply(h_lm, self.valid_mask_local, self.vocab_size)
+            E_wte_local, E_lm_local = self.finalize_local_shards(h_wte, h_lm)
+            E_wte = _RowShardAllGather.apply(E_wte_local)
+            E_lm = _RowShardAllGather.apply(E_lm_local).t().contiguous()
+            return E_wte, E_lm
+        target_dtype = torch.bfloat16 if E_pad.is_cuda else torch.float32
+        h_wte, h_lm = self.run_post_local(E_pad)
+        mu_w = (h_wte * self.valid_mask).sum(dim=0, keepdim=True) / float(self.vocab_size)
+        mu_l = (h_lm * self.valid_mask).sum(dim=0, keepdim=True) / float(self.vocab_size)
+        h_wte = h_wte - mu_w * self.valid_mask
+        h_lm = h_lm - mu_l * self.valid_mask
+        E_wte_local, E_lm_local = self.finalize_local_shards(h_wte, h_lm)
+        return E_wte_local.to(target_dtype), E_lm_local.t().contiguous().to(target_dtype)
+
+    def matrix_params(self):
+        return [
+            self.merge_fc.weight, self.merge_proj.weight,
+            self.post_wte[0].c_fc.weight, self.post_wte[0].c_proj.weight,
+            self.post_lm[0].c_fc.weight, self.post_lm[0].c_proj.weight,
+        ]
+
+
 class GPT(nn.Module):
     def __init__(self, config, pad_vocab_size_to=64):
         super().__init__()
         self.config = config
         self.window_sizes = self._compute_window_sizes(config)
         padded_vocab = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
+        self.padded_vocab = padded_vocab
         if padded_vocab != config.vocab_size:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab}")
-        self.transformer = nn.ModuleDict({
-            "wte": nn.Embedding(padded_vocab, config.n_embd),
-            "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
-        })
-        self.lm_head = CastedLinearT(config.n_embd, padded_vocab)
+        tdict = {"h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)])}
+        if not config.comp_bpe:
+            tdict["wte"] = nn.Embedding(padded_vocab, config.n_embd)
+        self.transformer = nn.ModuleDict(tdict)
+        self.lm_head = None if config.comp_bpe else CastedLinearT(config.n_embd, padded_vocab)
+        self.composer = GPT2TreeComposer(config, padded_vocab) if config.comp_bpe else None
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
         head_dim = config.n_embd // config.n_head
@@ -533,8 +813,12 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def init_weights(self):
-        torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
-        torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
+        if "wte" in self.transformer:
+            torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
+        if self.lm_head is not None:
+            torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
+        if self.composer is not None:
+            self.composer.init_weights()
         s = 3**0.5 * self.config.n_embd**-0.5
         for block in self.transformer.h:
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s)
@@ -558,11 +842,11 @@ class GPT(nn.Module):
         head_dim = self.config.n_embd // self.config.n_head
         cos, sin = self._precompute_rotary(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
-        if self.transformer.wte.weight.device.type == "cuda":
+        if "wte" in self.transformer and self.transformer.wte.weight.device.type == "cuda":
             self.transformer.wte.to(dtype=torch.bfloat16)
 
     def _precompute_rotary(self, seq_len, head_dim, base=10000):
-        device = self.transformer.wte.weight.device
+        device = self.get_device()
         # Half-truncated RoPE: only rotate half the dims, leave the rest stationary
         half = head_dim // 4  # number of frequency pairs for the rotated half
         inv_freq = 1.0 / (base ** (torch.arange(0, half * 2, 2, dtype=torch.float32, device=device) / (half * 2)))
@@ -582,7 +866,35 @@ class GPT(nn.Module):
         return sizes
 
     def get_device(self):
-        return self.transformer.wte.weight.device
+        return self.resid_lambdas.device
+
+    def compose_tables(self):
+        if self.composer is None:
+            return None, None
+        return self.composer()
+
+    @torch.no_grad()
+    def bake_embeddings(self):
+        """Collapse the BPE-tree composer once into static (E_wte [V, D], E_lm [D, V]) tables."""
+        return self.compose_tables()
+
+    def project_composer_constraints(self):
+        if self.composer is not None:
+            self.composer.project_constraints()
+
+    def sharded_param_names(self):
+        if self.composer is None or not self.composer.shard_res:
+            return set()
+        return {"composer.res_wte", "composer.res_lm"}
+
+    def backward_composed(self, E_wte, E_wte_leaf, E_lm, E_lm_leaf):
+        srcs, grads = [], []
+        if E_wte is not None and E_wte_leaf is not None and E_wte_leaf.grad is not None:
+            srcs.append(E_wte); grads.append(E_wte_leaf.grad)
+        if E_lm is not None and E_lm_leaf is not None and E_lm_leaf.grad is not None:
+            srcs.append(E_lm); grads.append(E_lm_leaf.grad)
+        if srcs:
+            torch.autograd.backward(srcs, grads)
 
     def _xsa_enabled(self, layer_idx):
         if self.config.xsa_mode == "off":
@@ -608,13 +920,16 @@ class GPT(nn.Module):
                 f"num_iterations must be in [1, {self.config.num_iterations + 2}], "
                 f"got {active_num_iterations}"
             )
-        nparams = sum(p.numel() for p in self.parameters())
+        sharded_names = self.sharded_param_names()
+        sharded_mult = self.composer.shard_world_size if self.composer is not None else 1
+        nparams = sum(p.numel() * (sharded_mult if n in sharded_names else 1) for n, p in self.named_parameters())
         shared_recurrent_params = (
             sum(p.numel() for p in self.transformer.h.parameters())
             + sum(p.numel() for p in self.ve_projs.parameters())
         )
         # Exclude non-matmul params: embedding lookup + elementwise scalars
-        nparams_exclude = (self.transformer.wte.weight.numel()
+        wte_numel = self.transformer.wte.weight.numel() if "wte" in self.transformer else 0
+        nparams_exclude = (wte_numel
                           + self.resid_lambdas.numel()
                           + self.x0_lambdas.numel()
                           + self.skip_weights.numel()
@@ -642,24 +957,46 @@ class GPT(nn.Module):
             for p in all_h_params
             if id(p) not in attn_gate_ids
         ]
-        embed_params = list(self.transformer.wte.parameters())
-        lm_head_params = list(self.lm_head.parameters())
+        embed_params = list(self.transformer.wte.parameters()) if "wte" in self.transformer else []
+        lm_head_params = list(self.lm_head.parameters()) if self.lm_head is not None else []
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
         skip_params = [self.skip_weights]
         xsa_params = [self.xsa_alphas] if self.config.xsa_mode != "off" else []
 
-        param_groups = [
-            dict(kind='adamw', params=lm_head_params, lr=UNEMBEDDING_LR, betas=ADAM_BETAS, eps=1e-10, weight_decay=WEIGHT_DECAY),
-            dict(kind='adamw', params=embed_params, lr=EMBEDDING_LR, betas=ADAM_BETAS, eps=1e-10, weight_decay=WEIGHT_DECAY),
+        param_groups = []
+        if lm_head_params:
+            param_groups.append(dict(kind='adamw', params=lm_head_params, lr=UNEMBEDDING_LR, betas=ADAM_BETAS, eps=1e-10, weight_decay=WEIGHT_DECAY))
+        if embed_params:
+            param_groups.append(dict(kind='adamw', params=embed_params, lr=EMBEDDING_LR, betas=ADAM_BETAS, eps=1e-10, weight_decay=WEIGHT_DECAY))
+        param_groups.extend([
             dict(kind='adamw', params=resid_params, lr=SCALAR_LR * 0.01, betas=ADAM_BETAS, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=x0_params, lr=SCALAR_LR, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=skip_params, lr=SCALAR_LR * 0.01, betas=ADAM_BETAS, eps=1e-10, weight_decay=0.0),
             dict(kind='adamw', params=attn_gate_params, lr=SCALAR_LR, betas=(0.9, 0.99), eps=1e-10, weight_decay=0.0),
-        ]
+        ])
         if xsa_params:
             param_groups.append(dict(kind='adamw', params=xsa_params, lr=SCALAR_LR,
                                      betas=(0.9, 0.95), eps=1e-10, weight_decay=0.0))
+        if self.composer is not None:
+            comp_mats = self.composer.matrix_params()
+            for shape in sorted({p.shape for p in comp_mats}):
+                gp = [p for p in comp_mats if p.shape == shape]
+                param_groups.append(dict(kind='muon', params=gp, lr=self.config.comp_lr * _lr_mult,
+                                         momentum=0.95, ns_steps=5, beta2=0.95, weight_decay=self.config.comp_wd))
+            res_kind = 'adamw_local' if self.composer.shard_res else 'adamw'
+            param_groups.extend([
+                dict(kind='adamw', params=[self.composer.base_emb],
+                     lr=self.config.comp_base_lr * _lr_mult, betas=ADAM_BETAS, eps=1e-10, weight_decay=0.0),
+                dict(kind=res_kind, params=[self.composer.res_wte],
+                     lr=EMBEDDING_LR, betas=ADAM_BETAS, eps=1e-10, weight_decay=WEIGHT_DECAY),
+                dict(kind='adamw', params=[self.composer.wte_scale],
+                     lr=0.005 * _lr_mult, betas=ADAM_BETAS, eps=1e-10, weight_decay=0.0),
+                dict(kind=res_kind, params=[self.composer.res_lm],
+                     lr=UNEMBEDDING_LR, betas=ADAM_BETAS, eps=1e-10, weight_decay=WEIGHT_DECAY),
+                dict(kind='adamw', params=[self.composer.lm_scale],
+                     lr=0.005 * _lr_mult, betas=ADAM_BETAS, eps=1e-10, weight_decay=0.0),
+            ])
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
             param_groups.append(dict(kind='muon', params=group_params, lr=MATRIX_LR,
@@ -686,7 +1023,7 @@ class GPT(nn.Module):
 
         return x
 
-    def _mtp_loss(self, x, targets, mtp_weights):
+    def _mtp_loss(self, x, targets, mtp_weights, lm_head_weight=None):
         """Fused softcapped cross-entropy with multi-token prediction.
 
         a SINGLE lm_head produces one set of logits per position,
@@ -696,10 +1033,11 @@ class GPT(nn.Module):
         to (n_embd, vocab) -- the layout the kernel expects.
         """
         x_flat = x.reshape(-1, x.size(-1)).contiguous()
-        assert self.lm_head.weight.size(1) == CE_KERNEL_VOCAB_SIZE, (
-            f"lm_head vocab {self.lm_head.weight.size(1)} != fused kernel VOCAB_SIZE {CE_KERNEL_VOCAB_SIZE}")
+        w = lm_head_weight if lm_head_weight is not None else self.lm_head.weight
+        assert w.size(1) == CE_KERNEL_VOCAB_SIZE, (
+            f"lm_head vocab {w.size(1)} != fused kernel VOCAB_SIZE {CE_KERNEL_VOCAB_SIZE}")
         return FusedSoftcappedCrossEntropy.apply(
-            x_flat, targets.reshape(-1), mtp_weights, self.lm_head.weight,
+            x_flat, targets.reshape(-1), mtp_weights, w,
             MTP_X_S, MTP_W_S, MTP_GRAD_S, 1.0)
 
     def forward(
@@ -709,6 +1047,8 @@ class GPT(nn.Module):
         loss_reduction='mean',
         num_iterations=None,
         mtp_weights=None,
+        wte_weight=None,
+        lm_head_weight=None,
     ):
         B, T = idx.size()
         active_num_iterations = (
@@ -721,7 +1061,7 @@ class GPT(nn.Module):
             )
 
         cos_sin = self.cos[:, :T], self.sin[:, :T]
-        x = norm(self.transformer.wte(idx))
+        x = norm(F.embedding(idx, wte_weight) if wte_weight is not None else self.transformer.wte(idx))
         x_emb = x  # original embedded input, used as the recurrent re-injection anchor
         grad_start_iteration = 0
         if self.training:
@@ -744,11 +1084,11 @@ class GPT(nn.Module):
             # Eval (mtp_weights=None / model.eval()) keeps the plain bf16 path below so
             # validation loss/bpb stay on the true next-token objective.
             if self.training and mtp_weights is not None:
-                return self._mtp_loss(x, targets, mtp_weights)
-            logits = self.lm_head(x)[..., :self.config.vocab_size].float()
+                return self._mtp_loss(x, targets, mtp_weights, lm_head_weight=lm_head_weight)
+            logits = (x @ lm_head_weight.type_as(x) if lm_head_weight is not None else self.lm_head(x))[..., :self.config.vocab_size].float()
             logits = 15 * torch.tanh(logits / 15)  # softcap
             return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-        logits = self.lm_head(x)[..., :self.config.vocab_size].float()
+        logits = (x @ lm_head_weight.type_as(x) if lm_head_weight is not None else self.lm_head(x))[..., :self.config.vocab_size].float()
         logits = 15 * torch.tanh(logits / 15)  # softcap
         return logits
 
@@ -937,21 +1277,87 @@ class DistMuonAdamW(torch.optim.Optimizer):
         future = dist.all_gather_into_tensor(stacked_params, updated, async_op=True).get_future()
         gather_list.append(dict(future=future, stacked_params=stacked_params, params=params))
 
+    def _reduce_adamw_local(self, group, world_size):
+        return dict(param_infos={p: p.grad for p in group['params'] if p.grad is not None})
+
+    def _compute_adamw_local(self, group, info, world_size):
+        inv_ws = 1.0 / world_size
+        for p, grad in info['param_infos'].items():
+            state = self.state[p]
+            if not state:
+                state['step'] = 0
+                state['exp_avg'] = torch.zeros_like(p)
+                state['exp_avg_sq'] = torch.zeros_like(p)
+            state['step'] += 1
+            if world_size > 1:
+                grad = grad * inv_ws
+            self._adamw_step_t.fill_(state['step'])
+            self._adamw_lr_t.fill_(group['lr'])
+            self._adamw_beta1_t.fill_(group['betas'][0])
+            self._adamw_beta2_t.fill_(group['betas'][1])
+            self._adamw_eps_t.fill_(group['eps'])
+            self._adamw_wd_t.fill_(group['weight_decay'])
+            adamw_step_fused(p, grad, state['exp_avg'], state['exp_avg_sq'],
+                           self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
+                           self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t)
+
     @torch.no_grad()
     def step(self):
         rank, world_size = dist.get_rank(), dist.get_world_size()
         reduce_infos = []
         for group in self.param_groups:
             if group['kind'] == 'adamw': reduce_infos.append(self._reduce_adamw(group, world_size))
+            elif group['kind'] == 'adamw_local': reduce_infos.append(self._reduce_adamw_local(group, world_size))
             elif group['kind'] == 'muon': reduce_infos.append(self._reduce_muon(group, world_size))
         gather_list = []
         for group, info in zip(self.param_groups, reduce_infos):
             if group['kind'] == 'adamw': self._compute_adamw(group, info, gather_list, rank, world_size)
+            elif group['kind'] == 'adamw_local': self._compute_adamw_local(group, info, world_size)
             elif group['kind'] == 'muon': self._compute_muon(group, info, gather_list, rank)
         for info in gather_list:
             info["future"].wait()
             if info.get("params") is not None:
                 torch._foreach_copy_(info["params"], list(info["stacked_params"][:len(info["params"])].unbind(0)))
+
+
+def gather_full_state_dict(orig_model, master_process):
+    """Collect full unsharded FP32 CPU state dict on rank 0 (collective across ranks if sharded)."""
+    sharded_names = orig_model.sharded_param_names()
+    use_ddp = dist.is_initialized() and dist.get_world_size() > 1
+    ws = dist.get_world_size() if use_ddp else 1
+    state = {}
+    for n, p in orig_model.named_parameters():
+        if n in sharded_names and use_ddp:
+            local = p.data.contiguous()
+            full = torch.empty((ws * local.size(0), *local.shape[1:]), dtype=local.dtype, device=local.device)
+            dist.all_gather_into_tensor(full, local)
+            if master_process:
+                state[n] = full.detach().float().cpu().clone()
+        elif master_process:
+            state[n] = p.data.detach().float().cpu().clone()
+    return state
+
+
+def load_and_broadcast_state_dict(orig_model, merged, master_process, ddp, device):
+    """Load merged full state dict from rank 0 and broadcast/scatter to all ranks."""
+    sharded_names = orig_model.sharded_param_names()
+    ws = dist.get_world_size() if ddp else 1
+    rk = dist.get_rank() if ddp else 0
+    with torch.no_grad():
+        for name, p in orig_model.named_parameters():
+            if name in sharded_names and ddp and ws > 1:
+                chunk = p.size(0)
+                if master_process and merged is not None and name in merged:
+                    full = merged[name].to(device, p.dtype).contiguous()
+                else:
+                    full = torch.empty((ws * chunk, *p.shape[1:]), dtype=p.dtype, device=device)
+                dist.broadcast(full, src=0)
+                p.copy_(full[rk * chunk:(rk + 1) * chunk])
+            else:
+                if master_process and merged is not None and name in merged:
+                    p.copy_(merged[name].to(p.device, p.dtype))
+                if ddp:
+                    dist.broadcast(p.data, src=0)
 # =============================================================================
 # Dataloader: BOS-aligned best-fit packing
 # =============================================================================
@@ -1049,7 +1455,13 @@ def evaluate_bpb(
     total_loss = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
     total_tokens = torch.tensor(0, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
+    base = getattr(model, "_orig_mod", model)
+    wte_w, lm_w = base.compose_tables() if getattr(base, "composer", None) is not None else (None, None)
     model_kwargs = {"num_iterations": num_iterations}
+    if wte_w is not None:
+        model_kwargs["wte_weight"] = wte_w
+    if lm_w is not None:
+        model_kwargs["lm_head_weight"] = lm_w
     for _ in range(steps):
         x, y, _ = next(batch_iter)
         loss2d = model(x, y, loss_reduction='none', **model_kwargs).view(-1)
@@ -1085,6 +1497,8 @@ def precompile_iteration_stages(model, x, y, mtp_weights, train_iteration_counts
         f"train={train_iteration_counts}, eval={eval_iteration_counts}"
     )
     was_training = model.training
+    base = getattr(model, "_orig_mod", model)
+    has_comp = getattr(base, "composer", None) is not None
     # Train precompile passes mirror the real training call: fused fp8 MTP path, so the
     # warmed-up graph for each iteration count matches step 1 and avoids a recompile.
     for count in train_iteration_counts:
@@ -1092,8 +1506,17 @@ def precompile_iteration_stages(model, x, y, mtp_weights, train_iteration_counts
         model.train()
         model.zero_grad(set_to_none=True)
         with autocast_ctx:
-            loss = model(x, y, num_iterations=count, mtp_weights=mtp_weights).mean()
+            if has_comp:
+                ew, el = base.compose_tables()
+                ew_l = ew.detach().requires_grad_(True)
+                el_l = el.detach().requires_grad_(True)
+                loss = model(x, y, num_iterations=count, mtp_weights=mtp_weights,
+                             wte_weight=ew_l, lm_head_weight=el_l).mean()
+            else:
+                loss = model(x, y, num_iterations=count, mtp_weights=mtp_weights).mean()
         loss.backward()
+        if has_comp:
+            base.backward_composed(ew, ew_l, el, el_l)
         model.zero_grad(set_to_none=True)
 
     # Eval precompile passes stay MTP-free (plain bf16 next-token), matching real eval.
@@ -1102,7 +1525,12 @@ def precompile_iteration_stages(model, x, y, mtp_weights, train_iteration_counts
         model.eval()
         with torch.no_grad():
             with autocast_ctx:
-                model(x, y, loss_reduction='none', num_iterations=count)
+                if has_comp:
+                    ew, el = base.compose_tables()
+                    model(x, y, loss_reduction='none', num_iterations=count,
+                          wte_weight=ew, lm_head_weight=el)
+                else:
+                    model(x, y, loss_reduction='none', num_iterations=count)
         synchronize()
     print0("  precompile done", flush=True)
     model.train(was_training)
@@ -1205,6 +1633,7 @@ print0(f"  dropout={args.dropout}")
 print0(f"  doc_shuffle={not args.no_doc_shuffle}")
 print0(f"  max_train_steps={args.max_train_steps}, xsa_mode={args.xsa_mode}")
 print0(f"  mtp_predict={args.mtp_predict}, mtp_anneal_frac={args.mtp_anneal_frac}")
+print0(f"  comp_bpe={not args.no_comp_bpe} (tree_hid={args.comp_tree_hid}, mlp_hid={args.comp_mlp_hid}, lr={args.comp_lr}, base_lr={args.comp_base_lr}, wd={args.comp_wd}, drop={args.comp_dropout}, wte_scale<={args.comp_wte_scale_max}, lm_scale<={args.comp_lm_scale_max})")
 print0(f"  run={run_name}")
 print0(f"  run_dir={run_dir}")
 print0(f"-----------------------")
@@ -1224,23 +1653,53 @@ for i in range(vocab_size):
 token_bytes = torch.tensor(token_bytes_list, dtype=torch.int32, device=device)
 
 # Build model
-config = GPTConfig(vocab_size=vocab_size, dropout=args.dropout, device_batch_size=args.device_batch_size,
-                   xsa_mode=args.xsa_mode, num_iterations=NUM_ITERATIONS)
+config = GPTConfig(
+    vocab_size=vocab_size,
+    dropout=args.dropout,
+    device_batch_size=args.device_batch_size,
+    xsa_mode=args.xsa_mode,
+    num_iterations=NUM_ITERATIONS,
+    comp_bpe=not args.no_comp_bpe,
+    comp_tree_hid=args.comp_tree_hid,
+    comp_mlp_hid=args.comp_mlp_hid,
+    comp_lr=args.comp_lr,
+    comp_base_lr=args.comp_base_lr,
+    comp_wd=args.comp_wd,
+    comp_dropout=args.comp_dropout,
+    comp_wte_scale_max=args.comp_wte_scale_max,
+    comp_lm_scale_max=args.comp_lm_scale_max,
+)
 with torch.device("meta"):
     model = GPT(config)
 model.to_empty(device=device)
+if model.composer is not None:
+    # Rebuild non-persistent BPE tree buffers on device (to_empty leaves buffers uninitialized)
+    _nl, _ltids, _v2t, _pairs = build_gpt2_bpe_tree(encoder)
+    model.composer.leaf_tids = _ltids.to(device)
+    model.composer.vid_to_topo = _v2t.to(device)
+    for _idx, (_lt, _rt) in enumerate(_pairs, start=1):
+        setattr(model.composer, f"left_{_idx}", _lt.to(device))
+        setattr(model.composer, f"right_{_idx}", _rt.to(device))
+    _vm = torch.zeros(model.padded_vocab, 1, dtype=torch.float32, device=device)
+    _vm[:vocab_size] = 1.0
+    model.composer.valid_mask = _vm
+    _r0 = model.composer.shard_rank * model.composer.res_rows
+    model.composer.valid_mask_local = _vm[_r0:_r0 + model.composer.res_rows].contiguous()
 model.init_weights()
 
 # The fused fp8 MTP kernel has a compile-time-fixed vocab; the padded model vocab must match.
-assert model.lm_head.weight.size(1) == CE_KERNEL_VOCAB_SIZE, (
-    f"padded vocab {model.lm_head.weight.size(1)} != fused kernel VOCAB_SIZE {CE_KERNEL_VOCAB_SIZE}; "
+assert model.padded_vocab == CE_KERNEL_VOCAB_SIZE, (
+    f"padded vocab {model.padded_vocab} != fused kernel VOCAB_SIZE {CE_KERNEL_VOCAB_SIZE}; "
     "the MTP CUDA kernel requires these to match")
 
-param_counts = sum(p.numel() for p in model.parameters())
+_sharded_names = model.sharded_param_names()
+_sharded_mult = model.composer.shard_world_size if model.composer is not None else 1
+param_counts = sum(p.numel() * (_sharded_mult if n in _sharded_names else 1) for n, p in model.named_parameters())
 transformer_params = sum(p.numel() for p in model.transformer.h.parameters())
 ve_params = sum(p.numel() for p in model.ve_projs.parameters())
-lm_head_params = sum(p.numel() for p in model.lm_head.parameters())
-other_params = param_counts - transformer_params - ve_params - lm_head_params
+lm_head_params = sum(p.numel() for p in model.lm_head.parameters()) if model.lm_head is not None else 0
+comp_params = sum(p.numel() * (_sharded_mult if f"composer.{n}" in _sharded_names else 1) for n, p in model.composer.named_parameters()) if model.composer is not None else 0
+other_params = param_counts - transformer_params - ve_params - lm_head_params - comp_params
 max_flops_per_token = model.estimate_flops(NUM_ITERATIONS)
 scheduled_iteration_counts = iteration_schedule_counts(ITERATION_SCHEDULE)
 schedule_flops_per_token = {
@@ -1252,12 +1711,17 @@ avg_flops_per_token = sum(
     * schedule_flops_per_token[stage.iterations]
     for stage in ITERATION_SCHEDULE.stages
 )
-print0(f"Parameters: {param_counts:,} (transformer: {transformer_params:,}, value_embeds: {ve_params:,}, lm_head: {lm_head_params:,}, other: {other_params:,})")
+print0(f"Parameters: {param_counts:,} (transformer: {transformer_params:,}, value_embeds: {ve_params:,}, lm_head: {lm_head_params:,}, composer: {comp_params:,}, other: {other_params:,})")
 print0(f"FLOPs per token at max iterations: {max_flops_per_token:e}")
 print0(f"Average scheduled FLOPs per token: {avg_flops_per_token:e}")
 
 # Compile
 orig_model = model
+if orig_model.composer is not None:
+    orig_model.composer.compose_tree = torch.compile(orig_model.composer.compose_tree, dynamic=False)
+    if orig_model.composer.shard_res:
+        orig_model.composer.run_post_local = torch.compile(orig_model.composer.run_post_local, dynamic=False)
+        orig_model.composer.finalize_local_shards = torch.compile(orig_model.composer.finalize_local_shards, dynamic=False)
 model = torch.compile(model, dynamic=False)
 
 # Optimizer
@@ -1454,33 +1918,57 @@ while current_epoch <= args.num_epochs:
     synchronize()
     t0 = time.time()
     mtp_w = get_mtp_weights(step)  # same weights across the grad-accum micro-steps
+    has_comp = orig_model.composer is not None
     if MG and step % args.mg_every == 0 and grad_accum_steps == 1:
         # split pairing on the device batch: first half adapts, second half is evaluated at the
         # adapted point; the optimizer receives the ordinary full-batch mean gradient
+        if has_comp:
+            with autocast_ctx:
+                E_wte, E_lm = orig_model.compose_tables()
+            E_wte_l = E_wte.detach().requires_grad_(True)
+            E_lm_l = E_lm.detach().requires_grad_(True)
+        else:
+            E_wte = E_lm = E_wte_l = E_lm_l = None
         half = x.size(0) // 2
         with autocast_ctx:
-            loss = model(x[:half], y[:half], num_iterations=active_num_iterations, mtp_weights=mtp_w).mean()
+            loss = model(x[:half], y[:half], num_iterations=active_num_iterations, mtp_weights=mtp_w,
+                         wte_weight=E_wte_l, lm_head_weight=E_lm_l).mean()
         (loss * 0.5).backward()
         mg_kept, mg_alpha = mg_temporary_step(step)
         with autocast_ctx:
-            loss_q = model(x[half:], y[half:], num_iterations=active_num_iterations, mtp_weights=mtp_w).mean()
+            loss_q = model(x[half:], y[half:], num_iterations=active_num_iterations, mtp_weights=mtp_w,
+                           wte_weight=E_wte_l, lm_head_weight=E_lm_l).mean()
         (loss_q * 0.5).backward()
         with torch.no_grad():
             torch._foreach_add_(mg_owned_params, mg_kept, alpha=-mg_alpha)   # restore the owned matrices
         del mg_kept
+        if has_comp:
+            orig_model.backward_composed(E_wte, E_wte_l, E_lm, E_lm_l)
+            del E_wte, E_lm, E_wte_l, E_lm_l
         train_loss = 0.5 * (loss.detach() + loss_q.detach())
         x, y, epoch = next(train_loader)
     else:
+        if has_comp:
+            with autocast_ctx:
+                E_wte, E_lm = orig_model.compose_tables()
+            E_wte_l = E_wte.detach().requires_grad_(True)
+            E_lm_l = E_lm.detach().requires_grad_(True)
+        else:
+            E_wte = E_lm = E_wte_l = E_lm_l = None
         for micro_step in range(grad_accum_steps):
             with autocast_ctx:
                 # MTP path returns per-token weighted loss (B*T,); mean() reduces it as
                 # before. During the MTP phase this loss is the weighted multi-offset sum,
                 # so the logged value runs higher than the naive run until the extra
                 # offsets anneal to zero.
-                loss = model(x, y, num_iterations=active_num_iterations, mtp_weights=mtp_w).mean()
+                loss = model(x, y, num_iterations=active_num_iterations, mtp_weights=mtp_w,
+                             wte_weight=E_wte_l, lm_head_weight=E_lm_l).mean()
             train_loss = loss.detach()
             (loss / grad_accum_steps).backward()
             x, y, epoch = next(train_loader)
+        if has_comp:
+            orig_model.backward_composed(E_wte, E_wte_l, E_lm, E_lm_l)
+            del E_wte, E_lm, E_wte_l, E_lm_l
 
     # Update optimizer
     lrm = get_lr_multiplier(step)
@@ -1507,6 +1995,7 @@ while current_epoch <= args.num_epochs:
         if group['kind'] == 'muon':
             group["momentum"] = get_muon_momentum(step)
     optimizer.step()
+    orig_model.project_composer_constraints()
     model.zero_grad(set_to_none=True)
     if ema_params is not None and step % args.update_ema_every == 0:
         torch._foreach_lerp_(ema_params, list(model.parameters()), 1 - param_ema_beta)
@@ -1572,8 +2061,10 @@ while current_epoch <= args.num_epochs:
         })
         # Save checkpoint for weight averaging
         ckpt_path = os.path.join(checkpoints_dir, f"epoch_{current_epoch:03d}.pt")
+        _ckpt_state = gather_full_state_dict(orig_model, master_process)
         if master_process:
-            torch.save({n: p.data.float().cpu() for n, p in orig_model.named_parameters()}, ckpt_path)
+            torch.save(_ckpt_state, ckpt_path)
+        del _ckpt_state
         late_ckpt_paths.append(ckpt_path)
         if len(late_ckpt_paths) > args.swa_last_epochs:
             old = late_ckpt_paths.pop(0)
@@ -1638,15 +2129,11 @@ if len(late_ckpt_paths) >= 2:
     n = len(late_ckpt_paths)
     raw_w = list(range(1, n + 1))
     weights = [w / sum(raw_w) for w in raw_w]
+    merged = None
     if master_process:
         ckpts = [torch.load(p, map_location="cpu", weights_only=True) for p in late_ckpt_paths]
         merged = {name: sum(weights[i] * ckpts[i][name].float() for i in range(n)) for name in ckpts[0]}
-        with torch.no_grad():
-            for name, p in orig_model.named_parameters():
-                if name in merged: p.copy_(merged[name].to(p.device, p.dtype))
-    if ddp:
-        dist.barrier()
-        for p in orig_model.parameters(): dist.broadcast(p.data, src=0)
+    load_and_broadcast_state_dict(orig_model, merged, master_process, ddp, device)
     model.eval()
     with autocast_ctx:
         avg_bpb, avg_loss = evaluate_bpb(model, build_val_loader(), eval_steps, token_bytes, num_iterations=NUM_ITERATIONS)
@@ -1679,6 +2166,7 @@ if master_process:
         "xsa_mode": args.xsa_mode,
         "mtp_predict": args.mtp_predict,
         "mtp_anneal_frac": args.mtp_anneal_frac,
+        "comp_bpe": not args.no_comp_bpe,
         "effective_train_tokens": step * TOTAL_BATCH_SIZE,
         "steps": step,
         "max_num_iterations": NUM_ITERATIONS,
@@ -1695,9 +2183,11 @@ if master_process:
     print0(f"Result saved to {result_path}")
 
 # Save final model
+_final_state = gather_full_state_dict(orig_model, master_process)
 if master_process:
     print0(f"Saving model to {artifact_model_path}")
-    torch.save({n: p.data.float().cpu() for n, p in orig_model.named_parameters()}, artifact_model_path)
+    torch.save(_final_state, artifact_model_path)
+del _final_state
 
 print0(f"Min val BPB: {min_val_bpb:.6f} | Min val Loss: {min_val_loss:.6f}")
 total_wall_time = time.time() - _script_start
